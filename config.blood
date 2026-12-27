@@ -1,0 +1,185 @@
+namespace crosshairaddons
+
+// The options of upstream, their saved form and the settings screen.
+
+priv const LABEL: str = "crosshairaddons.option."
+
+/// The saved options. The icon arrays are in the order `ENTITY` to `BREAK`.
+@derive(Copy)
+pub struct Options {
+    /// The mod shows anything.
+    pub enabled: bool
+    /// Icons also in third person.
+    pub third_person: bool
+    /// Move Minecraft's attack indicator below the icons that would cover it.
+    pub move_indicator: bool
+    /// Space between the lowest such icon and the indicator.
+    pub gap: i32
+    /// Which icons are on.
+    pub on: [bool; 6]
+    /// Each icon's offset from the middle of the screen.
+    pub x: [f32; 6]
+    /// Each icon's offset downwards.
+    pub y: [f32; 6]
+    /// The entity icon shows for every entity.
+    pub all_entities: bool
+    /// The rocket bar needs a worn elytra.
+    pub need_elytra: bool
+    /// The hitmarker also shows for hits without an arrow.
+    pub on_attack: bool
+    /// The hitmarker plays once instead of staying `hit_ticks`.
+    pub hit_once: bool
+    pub hit_ticks: i32
+    /// The shield break icon plays once instead of staying `break_ticks`.
+    pub break_once: bool
+    pub break_ticks: i32
+}
+
+/// Upstream's defaults.
+@budget(max_heap_allocs: 0)
+pub fn default_options() -> Options {
+    Options {
+        enabled: true, third_person: false, move_indicator: true, gap: -2i32,
+        on: [true, true, true, true, false, false],
+        x: [0.0f32; 6],
+        y: [0.0f32, 11.0f32, 19.0f32, 0.0f32, 8.5f32, 8.5f32],
+        all_entities: false, need_elytra: true, on_attack: false,
+        hit_once: true, hit_ticks: 15i32, break_once: true, break_ticks: 15i32,
+    }
+}
+
+/// The saved name of an icon's switch. Its offsets add `X` and `Y`.
+priv fn icon_key(i: u64) -> str {
+    match i {
+        ENTITY => "entityIndicator",
+        ELYTRA => "elytra",
+        ROCKET => "rocket",
+        HITMARKER => "hitmarker",
+        SHIELD => "shieldIndicator",
+        _ => "shieldBreak",
+    }
+}
+
+priv fn number(key: str, fallback: i32, low: i32, high: i32) -> i32 needs { marrow.Save } {
+    let v: f32 = marrow.cfg_f32(key, fallback.to_f32())
+    if v >= low.to_f32() && v <= high.to_f32() { v.to_i32() } else { fallback }
+}
+
+priv fn offset(key: str, fallback: f32) -> f32 needs { marrow.Save } {
+    let v: f32 = marrow.cfg_f32(key, fallback)
+    if v >= -500.0f32 && v <= 500.0f32 { v } else { fallback }
+}
+
+/// The saved options, upstream's defaults where one is missing or out of range.
+pub fn load_options() -> Options needs { marrow.Save } {
+    let o: Options = default_options()
+    o.enabled = marrow.cfg_bool("modEnabled", o.enabled)
+    o.third_person = marrow.cfg_bool("showInThirdPerson", o.third_person)
+    o.move_indicator = marrow.cfg_bool("moveAttackIndicator", o.move_indicator)
+    o.gap = number("attackIndicatorGap", o.gap, -5i32, 10i32)
+    for i in 0u64..6u64 {
+        let key: str = icon_key(i)
+        o.on[i] = marrow.cfg_bool(key, o.on[i])
+        o.x[i] = offset("${key}X", o.x[i])
+        o.y[i] = offset("${key}Y", o.y[i])
+    }
+    o.all_entities = marrow.cfg_bool("entityShowAll", o.all_entities)
+    o.need_elytra = marrow.cfg_bool("rocketHideWithoutElytra", o.need_elytra)
+    o.on_attack = marrow.cfg_bool("hitmarkerOnAttack", o.on_attack)
+    o.hit_once = marrow.cfg_bool("hitmarkerStopOnEnd", o.hit_once)
+    o.hit_ticks = number("hitmarkerDuration", o.hit_ticks, 0i32, 50i32)
+    o.break_once = marrow.cfg_bool("shieldBreakStopOnEnd", o.break_once)
+    o.break_ticks = number("shieldBreakDuration", o.break_ticks, 0i32, 50i32)
+    o
+}
+
+/// The entity types of the saved list, `player` without one. A name without a namespace is Minecraft's.
+pub fn load_types() -> Vec<u64> needs { marrow.Save } {
+    let out: Vec<u64> = []
+    let text: str = marrow.Save.cfg_get("entityList", "player")
+    for part in text.split(",") {
+        let name: str = part.trim().replace(" ", "_")
+        if !name.is_empty() {
+            let full: str = if name.contains(":") { name.clone() } else { "minecraft:$name" }
+            out.push(std.hash.xxh64(full, 0u64))
+        }
+    }
+    out
+}
+
+/// The open settings screen with its draft values.
+pub struct Menu {
+    pub ui: kit_vanilla.ConfigScreenState
+    pub schema: content.CfgSchema
+    pub store: content.CfgStore
+}
+
+priv fn row(mut menu: Menu, key: str, kind: content.CfgKind, low: i64, high: i64, preset: str, value: str) {
+    let edge: f64 = if kind is .Float { 500.0f64 } else { 0.0f64 }
+    content.CfgSchema.add(mut menu.schema, content.CfgField {
+        key: key.clone(), label: "$LABEL$key", comment: "$LABEL$key.tooltip", scope: .Client, kind,
+        min_i: low, max_i: high, min_f: -edge, max_f: edge,
+        def_str: preset.clone(), choices: [],
+    })
+    menu.store.values.push(value.clone())
+}
+
+priv fn flag(mut menu: Menu, key: str, preset: bool, value: bool) {
+    row(mut menu, key, .Bool, 0i64, 0i64, "$preset", "$value")
+}
+
+priv fn whole(mut menu: Menu, key: str, low: i64, high: i64, preset: i32, value: i32) {
+    row(mut menu, key, .Int, low, high, "$preset", "$value")
+}
+
+/// A settings screen that starts with `o` and the saved entity list.
+pub fn menu_new(o: Options, entities: str) -> Menu {
+    let schema: content.CfgSchema = content.CfgSchema.new()
+    let store: content.CfgStore = content.CfgStore.from_schema(schema)
+    let menu: Menu = Menu {
+        ui: kit_vanilla.ConfigScreenState.new("crosshairaddons.cfg", "crosshairaddons.title")
+        schema: move schema
+        store: move store
+    }
+    let d: Options = default_options()
+    flag(mut menu, "modEnabled", d.enabled, o.enabled)
+    flag(mut menu, "showInThirdPerson", d.third_person, o.third_person)
+    flag(mut menu, "moveAttackIndicator", d.move_indicator, o.move_indicator)
+    whole(mut menu, "attackIndicatorGap", -5i64, 10i64, d.gap, o.gap)
+    flag(mut menu, "entityIndicator", d.on[ENTITY], o.on[ENTITY])
+    flag(mut menu, "entityShowAll", d.all_entities, o.all_entities)
+    row(mut menu, "entityList", .Str, 0i64, 0i64, "player", entities)
+    flag(mut menu, "elytra", d.on[ELYTRA], o.on[ELYTRA])
+    flag(mut menu, "rocket", d.on[ROCKET], o.on[ROCKET])
+    flag(mut menu, "rocketHideWithoutElytra", d.need_elytra, o.need_elytra)
+    flag(mut menu, "hitmarker", d.on[HITMARKER], o.on[HITMARKER])
+    flag(mut menu, "hitmarkerOnAttack", d.on_attack, o.on_attack)
+    flag(mut menu, "hitmarkerStopOnEnd", d.hit_once, o.hit_once)
+    whole(mut menu, "hitmarkerDuration", 0i64, 50i64, d.hit_ticks, o.hit_ticks)
+    flag(mut menu, "shieldIndicator", d.on[SHIELD], o.on[SHIELD])
+    flag(mut menu, "shieldBreak", d.on[BREAK], o.on[BREAK])
+    flag(mut menu, "shieldBreakStopOnEnd", d.break_once, o.break_once)
+    whole(mut menu, "shieldBreakDuration", 0i64, 50i64, d.break_ticks, o.break_ticks)
+    for i in 0u64..6u64 {
+        let key: str = icon_key(i)
+        row(mut menu, "${key}X", .Float, 0i64, 0i64, "${d.x[i]}", "${o.x[i]}")
+        row(mut menu, "${key}Y", .Float, 0i64, 0i64, "${d.y[i]}", "${o.y[i]}")
+    }
+    menu
+}
+
+/// Draws one frame. `0` while open, `1` closed, `2` saved.
+pub fn menu_draw(mut menu: Menu) -> u32 needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    match kit_vanilla.config_screen(mut menu.ui, menu.schema, mut menu.store) {
+        .Saved => {
+            for i in 0u64..menu.schema.fields.len() {
+                marrow.Save.cfg_set(menu.schema.fields[i].key, menu.store.values[i])
+            }
+            let _: bool = marrow.Save.cfg_flush()
+            2u32
+        }
+        .Closed => 1u32,
+        .Extra(_) => 0u32,
+        .None => 0u32,
+    }
+}

@@ -1,0 +1,22 @@
+// Unofficial Marrow port of Walksy/Crosshair-Addons (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "crosshairaddons"
+    name: "Crosshair Addons (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Small icons around the crosshair. Unofficial Marrow port of Crosshair Addons."
+    side: .Client
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Walksy (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-crosshairaddons"
+    homepage: "https://github.com/G9Pedro/marrow-crosshairaddons"
+    issues: "https://github.com/G9Pedro/marrow-crosshairaddons/issues"
+    icon: "assets/crosshairaddons/icon.png"
+    caps: [.WorldRead, .Render, .Input, .Hud, .Assets, .Save]
+    hooks: [.ClientTick, .HudPhase, .Hud2d, .ScreenLifecycle, .ConfigReload, .Shutdown]
+    has_config_screen: true
+    client_config: ["modEnabled", "showInThirdPerson", "moveAttackIndicator", "attackIndicatorGap", "entityShowAll", "entityList", "rocketHideWithoutElytra", "hitmarkerOnAttack", "hitmarkerStopOnEnd", "hitmarkerDuration", "shieldBreakStopOnEnd", "shieldBreakDuration", "entityIndicator", "entityIndicatorX", "entityIndicatorY", "elytra", "elytraX", "elytraY", "rocket", "rocketX", "rocketY", "hitmarker", "hitmarkerX", "hitmarkerY", "shieldIndicator", "shieldIndicatorX", "shieldIndicatorY", "shieldBreak", "shieldBreakX", "shieldBreakY"]
+    deps: []
+}

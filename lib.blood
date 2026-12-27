@@ -1,0 +1,559 @@
+namespace crosshairaddons
+
+// Small icons around the crosshair: elytra, firework boost, arrow hit, aimed entity and shields.
+// Written new in Blood after the behaviour of Walksy/Crosshair-Addons (MIT).
+
+/// Screen id of the settings screen.
+pub const SETTINGS_SCREEN: u16 = 0x4341u16
+
+/// The icons, in upstream's order.
+pub const ENTITY: u64 = 0u64
+pub const ELYTRA: u64 = 1u64
+pub const ROCKET: u64 = 2u64
+pub const HITMARKER: u64 = 3u64
+pub const SHIELD: u64 = 4u64
+pub const BREAK: u64 = 5u64
+
+/// Ticks one play of a one-picture animation takes at upstream's speed.
+pub const PLAY_TICKS: u64 = 11u64
+/// Ticks each of the five shield break pictures stays.
+pub const FRAME_TICKS: u64 = 4u64
+/// Ticks of blocking after which the shield icon shows.
+pub const RAISE_TICKS: u64 = 5u64
+/// Ticks a player must have blocked for an axe hit on them to count.
+pub const BLOCKING_TICKS: u64 = 3u64
+/// Ticks after an axe swing in which a shield break sound belongs to it.
+pub const BREAK_WINDOW: u64 = 20u64
+/// How far from the player the shield break sound may be.
+pub const BREAK_RADIUS: f64 = 6.0f64
+
+/// Every icon is a 15 by 15 picture.
+priv const SIZE: i32 = 15i32
+priv const CHEST_SLOT: u16 = 38u16
+priv const WHITE: u32 = 0xFFFF_FFFFu32
+
+/// One firework rocket that boosts the own player.
+@derive(Copy)
+pub struct Boost {
+    pub entity: ai.EntityId
+    /// Tick it was first seen.
+    pub born: u64
+    /// `1 + flight_duration` of the rocket.
+    pub flight: u32
+}
+
+/// An axe swing at a blocking player.
+@derive(Copy)
+pub struct Swing {
+    pub pid: u32
+    pub tick: u64
+}
+
+/// The attack indicator drawn below the icons instead of Minecraft's.
+@derive(Copy)
+pub struct Moved {
+    pub y: i32
+    /// Minecraft would show its "ready" sign.
+    pub ready: bool
+}
+
+/// All that the mod keeps between ticks.
+pub struct State {
+    pub loaded: bool
+    pub opt: Options
+    pub types: Vec<u64>
+    pub menu: Option<Menu>
+    pub tick: u64
+    /// Bit `n`: icon `n` is on screen.
+    pub shown: u32
+    /// Part of the boost still to come.
+    pub rocket: f32
+    /// Shield break picture, `0` to `4`.
+    pub frame: u64
+    pub boosts: Vec<Boost>
+    /// `1 + flight_duration` of the rocket last held.
+    pub flight: u32
+    pub hit: Option<u64>
+    pub broke: Option<u64>
+    pub swing: Option<Swing>
+    /// The aimed player and how long their shield has been up.
+    pub aim: u32
+    pub raised: u64
+    pub damage_seq: u64
+    pub sound_seq: u64
+    pub moved: Option<Moved>
+    /// Minecraft's indicator is hidden.
+    pub hidden: bool
+}
+
+/// A state whose options are not read yet.
+pub fn new_state() -> State {
+    State {
+        loaded: false, opt: default_options(), types: [], menu: .None, tick: 0u64, shown: 0u32,
+        rocket: 0.0f32, frame: 0u64, boosts: [], flight: 2u32, hit: .None, broke: .None, swing: .None,
+        aim: 0u32, raised: 0u64, damage_seq: 0u64, sound_seq: 0u64, moved: .None, hidden: false,
+    }
+}
+
+priv fn id(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Where an icon goes on a screen of `gw` by `gh` GUI pixels.
+@budget(max_heap_allocs: 0)
+pub fn place(o: Options, icon: u64, gw: i32, gh: i32) -> marrow.Rect {
+    let x: f32 = ((gw - SIZE) / 2i32).to_f32() + o.x[icon]
+    let y: f32 = ((gh - SIZE) / 2i32).to_f32() + o.y[icon]
+    marrow.rect(x, y, SIZE.to_f32(), SIZE.to_f32())
+}
+
+/// The top of the attack indicator: pushed below every shown icon that would cover it.
+@budget(max_heap_allocs: 0)
+pub fn indicator_y(o: Options, shown: u32, gw: i32, gh: i32) -> i32 {
+    let left: i32 = gw / 2i32 - 8i32
+    let top: i32 = gh / 2i32 + 9i32
+    for i in 0u64..6u64 {
+        if (shown & (1u32 << i.to_u32())) != 0u32 {
+            let r: marrow.Rect = place(o, i, gw, gh)
+            if r.x.to_i32() < left + 16i32 && (r.x + r.w).to_i32() > left && r.y.to_i32() < top + 16i32 && (r.y + r.h).to_i32() > top {
+                let below: i32 = (r.y + r.h).to_i32() + o.gap
+                if below > top {
+                    top = below
+                }
+            }
+        }
+    }
+    top
+}
+
+/// How many pixels of the rocket picture are drawn with `part` of the boost left. Its 13 columns start at 1.
+@budget(max_heap_allocs: 0)
+pub fn rocket_width(part: f32) -> i32 {
+    let p: f32 = if part > 1.0f32 { 1.0f32 } else if part > 0.0f32 { part } else { 0.0f32 }
+    let exact: f32 = p * 13.0f32
+    let columns: i32 = exact.to_i32()
+    if columns.to_f32() < exact {
+        columns += 1i32
+    }
+    1i32 + std.num.max(columns, 1i32)
+}
+
+priv fn held(slot: u16) -> marrow.StackHandle needs { marrow.WorldRead } {
+    marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, slot)
+}
+
+priv fn selected() -> marrow.StackHandle needs { marrow.WorldRead } {
+    held(marrow.WorldRead.player_selected_slot(0u64).to_u16())
+}
+
+priv fn is(stack: marrow.StackHandle, name: str) -> bool {
+    stack.amount > 0i64 && stack.key.bits == id(name)
+}
+
+/// Follows the rockets around a gliding player. `.None` without a boost.
+priv fn boost(mut st: State, gliding: bool, worn: bool) -> Option<f32> needs { marrow.WorldRead } {
+    if st.opt.need_elytra && !worn {
+        st.boosts.clear()
+        return .None
+    }
+    if gliding {
+        // Read while gliding: the last rocket of a stack is gone once it is used.
+        for stack in [selected(), held(40u16)] {
+            if is(stack, "minecraft:firework_rocket") {
+                let meta: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+                st.flight = match marrow.WorldRead.item_fireworks_info(stack.key.bits, meta) {
+                    .Some(info) => 1u32 + info.flight_duration.to_u32(),
+                    .None => 1u32,
+                }
+                break
+            }
+        }
+    } else if st.boosts.is_empty() {
+        return .None
+    }
+    let .Some(pose) = marrow.WorldRead.player_pose(marrow.LOCAL_PLAYER_ID) else { return .None }
+    let at: marrow.Vec3d = pose.0
+    let low: marrow.Vec3d = marrow.Vec3d { x: at.x - 3.0f64, y: at.y - 3.0f64, z: at.z - 3.0f64 }
+    let high: marrow.Vec3d = marrow.Vec3d { x: at.x + 3.0f64, y: at.y + 4.0f64, z: at.z + 3.0f64 }
+    let near: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let n: u64 = marrow.WorldRead.entity_query_box(marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID), low, high, mut near).to_u64()
+    for i in 0u64..std.num.min(n, 64u64) {
+        let entity: ai.EntityId = near[i]
+        let .Some(info) = marrow.WorldRead.entity_get(entity) else { continue }
+        if info.type_hash != id("minecraft:firework_rocket") {
+            continue
+        }
+        let known: bool = false
+        for b in 0u64..st.boosts.len() {
+            if st.boosts[b].entity == entity {
+                known = true
+            }
+        }
+        if !known && gliding {
+            st.boosts.push(Boost { entity, born: st.tick, flight: st.flight })
+        }
+    }
+    let best: Option<f32> = .None
+    let i: u64 = 0u64
+    while i < st.boosts.len() {
+        let b: Boost = st.boosts[i]
+        // The box only finds new rockets: at full speed a mirrored rocket trails further behind.
+        if marrow.WorldRead.entity_get(b.entity) is .None {
+            st.boosts[i] = st.boosts[st.boosts.len() - 1u64]
+            let _: Boost = st.boosts.pop() ?? b
+            continue
+        }
+        // Upstream's lifetime: ten ticks a flight step and the mean of Minecraft's two random parts.
+        let life: f32 = 10.0f32 * b.flight.to_f32() + 5.5f32
+        let part: f32 = std.f32.min(1.0f32, std.f32.max(0.0f32, (life - (st.tick - b.born).to_f32()) / life))
+        best = .Some(std.f32.max(part, best ?? 0.0f32))
+        i += 1u64
+    }
+    best
+}
+
+/// Whether the damage was caused by the own player.
+priv fn mine(entity: ai.EntityId) -> bool needs { marrow.WorldRead } {
+    let .Some(pid) = marrow.entity_player_id(entity) else { return false }
+    let name: str = marrow.WorldRead.player_name(marrow.LOCAL_PLAYER_ID)
+    name.len() > 0u64 && marrow.WorldRead.player_name(pid) == name
+}
+
+/// Notes a player hit by the own arrow, or by the own hand with `on_attack`.
+priv fn listen_hits(mut st: State) needs { marrow.WorldRead } {
+    let events: [marrow.ClientDamageEvent; 16] = [marrow.client_damage_event_empty(); 16]
+    loop {
+        let n: u64 = marrow.WorldRead.client_damage_events(st.damage_seq, mut events).to_u64()
+        for i in 0u64..n {
+            let e: marrow.ClientDamageEvent = events[i]
+            st.damage_seq = e.seq
+            if e.kind == marrow.CLIENT_DMG_KIND_DAMAGE_EVENT && e.target_type_hash == id("minecraft:player")
+                && (e.damage_type_hash == id("minecraft:arrow") || (st.opt.on_attack && e.damage_type_hash == id("minecraft:player_attack")))
+                && e.target != e.attacker && mine(e.attacker) {
+                st.hit = .Some(st.tick)
+            }
+        }
+        if n < events.len() {
+            break
+        }
+    }
+}
+
+/// Whether this player blocks with a shield, as far as a client can tell.
+priv fn blocking(pid: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(v) = marrow.WorldRead.player_vitals(pid) else { return false }
+    if (v.flags & marrow.PLAYER_FLAG_USING_ITEM) == 0u32 {
+        return false
+    }
+    let entity: ai.EntityId = marrow.player_entity(pid)
+    let main: marrow.StackHandle = marrow.WorldRead.entity_item(entity, marrow.ENTITY_HAND_MAIN)
+    if is(main, "minecraft:shield") {
+        return true
+    }
+    if !is(marrow.WorldRead.entity_item(entity, marrow.ENTITY_HAND_OFF), "minecraft:shield") {
+        return false
+    }
+    // With the shield in the off hand a main hand item that can be used may be what is in use.
+    if is(main, "minecraft:bow") || is(main, "minecraft:crossbow") || is(main, "minecraft:trident") || is(main, "minecraft:potion") {
+        return false
+    }
+    main.amount <= 0i64 || marrow.WorldRead.item_food(main.key.bits, 0u32) is .None
+}
+
+/// The two shield icons: the aimed player blocks, or the own axe disabled a shield.
+priv fn shields(mut st: State, v: marrow.PlayerVitals, pid: u32) needs { marrow.WorldRead, marrow.Data } {
+    let before: u64 = if pid != 0u32 && pid == st.aim { st.raised } else { 0u64 }
+    st.raised = if pid != 0u32 && blocking(pid) { before + 1u64 } else { 0u64 }
+    st.aim = pid
+    if !st.opt.on[BREAK] {
+        return
+    }
+    if pid != 0u32 && (before >= BLOCKING_TICKS || st.raised >= BLOCKING_TICKS)
+        && (v.flags & marrow.PLAYER_FLAG_SWINGING) != 0u32 && marrow.stack_has_tag(selected(), "minecraft:axes") {
+        st.swing = .Some(Swing { pid, tick: st.tick })
+    }
+    // Reading keeps Marrow recording the sounds.
+    let events: [marrow.ClientSoundEvent; 16] = [marrow.client_sound_event_empty(); 16]
+    loop {
+        let n: u64 = marrow.WorldRead.client_sound_events(st.sound_seq, mut events).to_u64()
+        for i in 0u64..n {
+            st.sound_seq = events[i].seq
+            if st.swing is .Some(s) && events[i].sound_hash == id("minecraft:item.shield.break") && st.tick - s.tick <= BREAK_WINDOW {
+                let p: marrow.Vec3d = marrow.WorldRead.player_pos(s.pid)
+                let dx: f64 = p.x - events[i].pos.x
+                let dy: f64 = p.y - events[i].pos.y
+                let dz: f64 = p.z - events[i].pos.z
+                if dx * dx + dy * dy + dz * dz <= BREAK_RADIUS * BREAK_RADIUS {
+                    st.broke = .Some(st.tick)
+                    st.swing = .None
+                }
+            }
+        }
+        if n < events.len() {
+            break
+        }
+    }
+}
+
+/// Whether Minecraft shows the "ready" sign: a living target and a slow enough weapon.
+priv fn target_ready(v: marrow.PlayerVitals) -> bool needs { marrow.WorldRead } {
+    if v.target_kind != marrow.TARGET_ENTITY {
+        return false
+    }
+    let .Some(target) = marrow.WorldRead.entity_get(v.target_entity) else { return false }
+    if target.health <= 0.0f32 {
+        return false
+    }
+    // Attack speed under 4 is a delay over 5 ticks.
+    let speed: f64 = 4.0f64
+    let stack: marrow.StackHandle = selected()
+    let meta: u32 = (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if stack.amount > 0i64 && marrow.WorldRead.item_attribute_modifier(stack.key.bits, meta, id("minecraft:attack_speed"), marrow.ITEM_ATTR_SLOT_ANY) is .Some(m) {
+        speed += m
+    }
+    let effects: [marrow.ActiveEffect; 16] = [marrow.active_effect_empty(); 16]
+    let n: u64 = marrow.WorldRead.player_effects(marrow.LOCAL_PLAYER_ID, mut effects).to_u64()
+    for i in 0u64..std.num.min(n, 16u64) {
+        let level: f64 = effects[i].amplifier.to_f64() + 1.0f64
+        if effects[i].effect_hash == id("minecraft:haste") {
+            speed = speed * (1.0f64 + 0.1f64 * level)
+        } else if effects[i].effect_hash == id("minecraft:mining_fatigue") {
+            speed = speed * (1.0f64 - 0.1f64 * level)
+        }
+    }
+    speed < 3.999f64
+}
+
+priv fn recent(since: Option<u64>, tick: u64, once: bool, one_play: u64, ticks: i32) -> Option<u64> {
+    let .Some(start) = since else { return .None }
+    let age: u64 = tick - start
+    let limit: u64 = if once { one_play } else { std.num.max(ticks, 0i32).to_u64() }
+    if age < limit { .Some(age) } else { .None }
+}
+
+/// Works out which icons are on screen this tick.
+priv fn icons(mut st: State, v: marrow.PlayerVitals) -> u32 needs { marrow.WorldRead, marrow.Data } {
+    let o: Options = st.opt
+    let mask: u32 = 0u32
+    let worn: bool = is(held(CHEST_SLOT), "minecraft:elytra")
+    if o.on[ELYTRA] && worn {
+        mask = mask | (1u32 << ELYTRA.to_u32())
+    }
+    if o.on[ROCKET] {
+        if boost(mut st, (v.flags & marrow.PLAYER_FLAG_FALL_FLYING) != 0u32, worn) is .Some(part) {
+            st.rocket = part
+            mask = mask | (1u32 << ROCKET.to_u32())
+        }
+    }
+    if o.on[HITMARKER] {
+        listen_hits(mut st)
+        if recent(st.hit, st.tick, o.hit_once, PLAY_TICKS, o.hit_ticks) is .Some(_) {
+            mask = mask | (1u32 << HITMARKER.to_u32())
+        }
+    }
+    let kind: u64 = if v.target_kind == marrow.TARGET_ENTITY {
+        match marrow.WorldRead.entity_get(v.target_entity) {
+            .Some(info) => if (info.flags & marrow.ENTITY_FLAG_PLAYER) != 0u32 { id("minecraft:player") } else { info.type_hash },
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    if o.on[ENTITY] && v.target_kind == marrow.TARGET_ENTITY && (o.all_entities || st.types.contains(kind)) {
+        mask = mask | (1u32 << ENTITY.to_u32())
+    }
+    if o.on[SHIELD] || o.on[BREAK] {
+        let pid: u32 = if kind == id("minecraft:player") { marrow.entity_player_id(v.target_entity) ?? 0u32 } else { 0u32 }
+        shields(mut st, v, pid)
+        if o.on[SHIELD] && st.raised >= RAISE_TICKS {
+            mask = mask | (1u32 << SHIELD.to_u32())
+        }
+        if recent(st.broke, st.tick, o.break_once, 5u64 * FRAME_TICKS, o.break_ticks) is .Some(age) {
+            st.frame = (age / FRAME_TICKS) % 5u64
+            mask = mask | (1u32 << BREAK.to_u32())
+        }
+    }
+    mask
+}
+
+/// One client tick: the icons, and whether the attack indicator has to move.
+priv fn step(mut st: State) needs { marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Gpu } {
+    st.tick += 1u64
+    st.shown = 0u32
+    st.moved = .None
+    if st.opt.enabled {
+        match marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) {
+            .Some(v) => {
+                let mask: u32 = icons(mut st, v)
+                if st.opt.third_person || marrow.Gpu.camera_state().camera_type == marrow.CAMERA_TYPE_FIRST_PERSON {
+                    st.shown = mask
+                }
+                if st.opt.move_indicator && st.shown != 0u32 {
+                    st.moved = moved(st, v)
+                }
+            }
+            .None => {
+                st.boosts.clear()
+                st.aim = 0u32
+            }
+        }
+    }
+    if st.moved is .Some(_) {
+        // Again each tick: Marrow drops the mask on every disconnect.
+        st.hidden = true
+        let _: bool = marrow.Ui.set_hud_suppress(marrow.HUD_SUPPRESS_ATTACK_INDICATOR)
+    } else if st.hidden {
+        st.hidden = false
+        let _: bool = marrow.Ui.set_hud_suppress(0u32)
+    }
+}
+
+/// Minecraft's crosshair indicator is on screen and an icon would cover it.
+priv fn moved(st: State, v: marrow.PlayerVitals) -> Option<Moved> needs { marrow.Ui, marrow.WorldRead, marrow.Gpu } {
+    let .Some(bars) = marrow.Ui.hud_bars() else { return .None }
+    let hidden: u32 = marrow.HUD_BAR_FLAG_HUD_HIDDEN | marrow.HUD_BAR_FLAG_SPECTATOR | marrow.HUD_BAR_FLAG_DEBUG_OPEN
+    if bars.attack_indicator != marrow.ATTACK_INDICATOR_CROSSHAIR || (bars.flags & hidden) != 0u32
+        || marrow.Gpu.camera_state().camera_type != marrow.CAMERA_TYPE_FIRST_PERSON {
+        return .None
+    }
+    let y: i32 = indicator_y(st.opt, st.shown, bars.gui_width, bars.gui_height)
+    if y == bars.gui_height / 2i32 + 9i32 {
+        return .None
+    }
+    let ready: bool = bars.attack_strength_scale >= 1.0f32 && target_ready(v)
+    if bars.attack_strength_scale >= 1.0f32 && !ready {
+        return .None
+    }
+    .Some(Moved { y, ready })
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<State>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<State>>(|| std.Box.new<State>(new_state()))
+}
+
+priv fn load(mut st: State) needs { marrow.Save } {
+    st.loaded = true
+    st.opt = load_options()
+    st.types = load_types()
+}
+
+/// Updates the icons once a tick.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save, marrow.WorldRead, marrow.Data, marrow.Gpu } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    if !sl[0u64].loaded {
+        load(mut sl[0u64])
+    }
+    step(mut sl[0u64])
+}
+
+priv fn sprite_name(icon: u64, frame: u64) -> str {
+    match icon {
+        ENTITY => "crosshairaddons:entity",
+        ELYTRA => "crosshairaddons:elytra",
+        ROCKET => "crosshairaddons:rocket",
+        HITMARKER => "crosshairaddons:hitmarker",
+        SHIELD => "crosshairaddons:shield_0",
+        _ => match frame {
+            0u64 => "crosshairaddons:shield_0",
+            1u64 => "crosshairaddons:shield_1",
+            2u64 => "crosshairaddons:shield_2",
+            3u64 => "crosshairaddons:shield_3",
+            _ => "crosshairaddons:shield_4",
+        },
+    }
+}
+
+priv fn sprite(name: str, x: f32, y: f32, w: i32, h: i32) needs { marrow.Ui } {
+    let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, w.to_f32(), h.to_f32())
+    let _: bool = marrow.Ui.sprite(id(name), src, marrow.rect(x, y, w.to_f32(), h.to_f32()), WHITE)
+}
+
+/// Draws the icons right after Minecraft's crosshair.
+pub fn on_hud_phase() needs { marrow.Core, marrow.Ui } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else { return }
+    if ctx.phase != marrow.HUD_PHASE_PRE_HOTBAR {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    let shown: u32 = sl[0u64].shown
+    if shown == 0u32 {
+        return
+    }
+    let .Some(bars) = marrow.Ui.hud_bars() else { return }
+    if (bars.flags & marrow.HUD_BAR_FLAG_HUD_HIDDEN) != 0u32 {
+        return
+    }
+    for i in 0u64..6u64 {
+        if (shown & (1u32 << i.to_u32())) != 0u32 {
+            let r: marrow.Rect = place(sl[0u64].opt, i, bars.gui_width, bars.gui_height)
+            let w: i32 = if i == ROCKET { rocket_width(sl[0u64].rocket) } else { SIZE }
+            sprite(sprite_name(i, sl[0u64].frame), r.x, r.y, w, SIZE)
+        }
+    }
+    let .Some(m) = sl[0u64].moved else { return }
+    let x: f32 = (bars.gui_width / 2i32 - 8i32).to_f32()
+    let y: f32 = m.y.to_f32()
+    let strength: f32 = bars.attack_strength_scale
+    if strength < 1.0f32 {
+        sprite("minecraft:hud/crosshair_attack_indicator_background", x, y, 16i32, 4i32)
+        let w: i32 = (strength * 17.0f32).to_i32()
+        if w > 0i32 {
+            sprite("minecraft:hud/crosshair_attack_indicator_progress", x, y, w, 4i32)
+        }
+    } else if m.ready {
+        sprite("minecraft:hud/crosshair_attack_indicator_full", x, y, 16i32, 16i32)
+    }
+}
+
+/// Reads the options again after the file changed.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    load(mut sl[0u64])
+}
+
+/// Opens the settings from the config button of the mod list.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG || ev.target_mod_hash != marrow.channel_hash("crosshairaddons") {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    if marrow.Ui.open_local_screen_ex(SETTINGS_SCREEN, marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG) {
+        load(mut sl[0u64])
+        sl[0u64].menu = .Some(menu_new(sl[0u64].opt, marrow.Save.cfg_get("entityList", "player")))
+    }
+}
+
+/// Draws the settings screen while it is open.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    if !marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != SETTINGS_SCREEN.to_u32() {
+        return
+    }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let sl: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    let .Some(menu) = sl[0u64].menu.take() else { return }
+    match menu_draw(mut menu) {
+        0u32 => { sl[0u64].menu = .Some(move menu) }
+        done => {
+            if done == 2u32 {
+                load(mut sl[0u64])
+            }
+            let _: bool = marrow.Ui.close_local_screen()
+        }
+    }
+}
+
+/// Gives Minecraft its indicator back and frees the state.
+pub fn on_shutdown() needs { marrow.Core, marrow.Ui } {
+    let _: bool = marrow.Ui.set_hud_suppress(0u32)
+    marrow.state_drop<std.Box<State>>()
+}

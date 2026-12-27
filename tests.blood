@@ -1,0 +1,366 @@
+namespace crosshairaddons
+
+priv const ME: u32 = 7u32
+priv const FOE: u32 = 8u32
+
+priv struct Sim {
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
+    zombie: ai.EntityId
+}
+
+priv fn at(x: f64) -> marrow.Vec3d {
+    marrow.Vec3d { x, y: 64.0f64, z: 0.0f64 }
+}
+
+priv fn id_of(name: str) -> u64 {
+    marrow.channel_hash(name)
+}
+
+priv fn stack(name: str) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(id_of(name)), amount: 1i64, aux_val: 0u64 }
+}
+
+/// The own player and another one, on a 320 by 240 screen with the crosshair indicator.
+priv fn world() -> Sim {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    // The local player of the mirror first, then the same player under its network id.
+    let _ = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, at(0.0f64))
+    let _ = marrow.sim_add_player(s, ME, 0i32, at(0.0f64))
+    let _ = marrow.sim_add_player(s, FOE, 0i32, at(2.0f64))
+    marrow.sim_set_player_name(s, marrow.LOCAL_PLAYER_ID, "me")
+    marrow.sim_set_player_name(s, ME, "me")
+    marrow.sim_set_player_name(s, FOE, "foe")
+    let zombie: ai.EntityId = marrow.sim_add_entity(s, "minecraft:zombie", 0i32, at(20.0f64), 0.3f32, 1.9f32, 20.0f32)
+    let sim: Sim = Sim { s, zombie }
+    bars(sim, 1.0f32, 0u32)
+    aim(sim, .None, 0u32)
+    sim
+}
+
+priv fn close(move sim: Sim) {
+    provide { marrow.SimHost(sim.s) } { on_shutdown() }
+    let Sim { s, zombie } = move sim
+    marrow.sim_close(move s)
+}
+
+priv fn bars(sim: Sim, strength: f32, flags: u32) {
+    let b: marrow.HudBarsInfo = marrow.hud_bars_info_default()
+    b.attack_indicator = marrow.ATTACK_INDICATOR_CROSSHAIR
+    b.attack_strength_scale = strength
+    b.flags = flags
+    b.gui_width = 320i32
+    b.gui_height = 240i32
+    marrow.sim_set_hud_bars(sim.s, .Some(b))
+}
+
+/// The own vitals: what the crosshair is on and the flags.
+priv fn aim(sim: Sim, target: Option<ai.EntityId>, flags: u32) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.flags = flags
+    if target is .Some(e) {
+        v.target_kind = marrow.TARGET_ENTITY
+        v.target_entity = e
+    }
+    marrow.sim_set_player_vitals(sim.s, marrow.LOCAL_PLAYER_ID, .Some(v))
+}
+
+priv fn put(sim: Sim, slot: u64, value: marrow.StackHandle) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim.s, |mut st: marrow.SimState| {
+        while st.players[0u64].inv.len() <= slot {
+            st.players[0u64].inv.push(marrow.stack_handle_empty())
+        }
+        st.players[0u64].inv[slot] = value
+    })
+}
+
+priv fn set(sim: Sim, key: str, value: str) {
+    provide { marrow.SimHost(sim.s) } {
+        marrow.Save.cfg_set(key, value)
+        on_config_reload()
+    }
+}
+
+/// One tick and one frame, as `name x y w h;` with y in half pixels doubled.
+priv fn frame(sim: Sim) -> str {
+    provide { marrow.SimHost(sim.s) } { on_client_tick() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim.s, |mut st: marrow.SimState| { st.sprite_draws.clear() })
+    for p in 0u8..marrow.HUD_PHASE_COUNT {
+        marrow.sim_set_hud_phase_context(sim.s, .Some(marrow.hud_phase_context_empty(p)))
+        provide { marrow.SimHost(sim.s) } { on_hud_phase() }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, str>(sim.s, |mut st: marrow.SimState| -> str {
+        let names: [str; 12] = ["entity", "elytra", "rocket", "hitmarker", "shield_0", "shield_1", "shield_2", "shield_3", "shield_4", "bg", "bar", "plus"]
+        let out: str = ""
+        for i in 0u64..st.sprite_draws.len() {
+            let d = st.sprite_draws[i]
+            let name: str = "?"
+            for n in 0u64..12u64 {
+                let full: str = if n < 9u64 {
+                    "crosshairaddons:${names[n]}"
+                } else if n == 9u64 {
+                    "minecraft:hud/crosshair_attack_indicator_background"
+                } else if n == 10u64 {
+                    "minecraft:hud/crosshair_attack_indicator_progress"
+                } else {
+                    "minecraft:hud/crosshair_attack_indicator_full"
+                }
+                if d.sprite_key == id_of(full) {
+                    name = names[n].clone()
+                }
+            }
+            out.push("$name ${d.dst.x.to_i32()} ${d.dst.y.to_i32()} ${d.dst.w.to_i32()} ${d.dst.h.to_i32()};")
+        }
+        out
+    })
+}
+
+priv fn ticks(sim: Sim, n: u64) -> str {
+    let out: str = ""
+    for _i in 0u64..n {
+        out = frame(sim)
+    }
+    out
+}
+
+priv fn hurt(sim: Sim, damage: str, attacker: u32, target_type: str) {
+    let e: marrow.ClientDamageEvent = marrow.client_damage_event_empty()
+    e.kind = marrow.CLIENT_DMG_KIND_DAMAGE_EVENT
+    e.damage_type_hash = id_of(damage)
+    e.attacker = marrow.player_entity(attacker)
+    // The player hit is the other one, so only the attacker tells whose hit it was.
+    e.target = if target_type != "minecraft:player" { sim.zombie } else if attacker == ME { marrow.player_entity(FOE) } else { marrow.player_entity(ME) }
+    e.target_type_hash = id_of(target_type)
+    let _ = marrow.sim_push_client_damage_event(sim.s, e)
+}
+
+priv const ELYTRA_AT: str = "elytra 152 123 15 15;"
+priv const HIT_AT: str = "hitmarker 152 112 15 15;"
+priv const FLAGS_GLIDING: u32 = marrow.PLAYER_FLAG_FALL_FLYING
+
+test "the elytra icon sits below the crosshair while an elytra is worn" {
+    let sim = world()
+    defer close(move sim)
+    assert frame(sim) == ""
+    put(sim, 38u64, stack("minecraft:elytra"))
+    assert frame(sim) == ELYTRA_AT
+    put(sim, 38u64, stack("minecraft:iron_chestplate"))
+    assert frame(sim) == ""
+    put(sim, 38u64, stack("minecraft:elytra"))
+    set(sim, "elytra", "false")
+    assert frame(sim) == ""
+    set(sim, "elytra", "true")
+    set(sim, "modEnabled", "false")
+    assert frame(sim) == ""
+}
+
+test "third person hides the icons unless chosen, and a hidden HUD always does" {
+    let sim = world()
+    defer close(move sim)
+    put(sim, 38u64, stack("minecraft:elytra"))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim.s, |mut st: marrow.SimState| { st.camera_state.camera_type = marrow.CAMERA_TYPE_THIRD_PERSON_BACK })
+    assert frame(sim) == ""
+    set(sim, "showInThirdPerson", "true")
+    assert frame(sim) == ELYTRA_AT
+    bars(sim, 1.0f32, marrow.HUD_BAR_FLAG_HUD_HIDDEN)
+    assert frame(sim) == ""
+}
+
+test "icons can be moved and a wrong offset keeps upstream's place" {
+    let sim = world()
+    defer close(move sim)
+    put(sim, 38u64, stack("minecraft:elytra"))
+    set(sim, "elytraX", "-20")
+    set(sim, "elytraY", "30")
+    assert frame(sim) == "elytra 132 142 15 15;"
+    set(sim, "elytraX", "9000")
+    set(sim, "elytraY", "nan")
+    assert frame(sim) == ELYTRA_AT
+}
+
+test "the entity icon shows for players, for listed types and for all when chosen" {
+    let sim = world()
+    defer close(move sim)
+    aim(sim, .Some(marrow.player_entity(FOE)), 0u32)
+    assert frame(sim) == "entity 152 112 15 15;"
+    aim(sim, .Some(sim.zombie), 0u32)
+    assert frame(sim) == ""
+    set(sim, "entityShowAll", "true")
+    assert frame(sim) == "entity 152 112 15 15;"
+    set(sim, "entityShowAll", "false")
+    set(sim, "entityList", " minecraft:pig , zombie ")
+    assert frame(sim) == "entity 152 112 15 15;"
+    aim(sim, .Some(marrow.player_entity(FOE)), 0u32)
+    assert frame(sim) == ""
+}
+
+test "an own arrow hitting a player shows the hitmarker for one play, other damage does not" {
+    let sim = world()
+    defer close(move sim)
+    assert frame(sim) == ""
+    hurt(sim, "minecraft:arrow", FOE, "minecraft:player")
+    hurt(sim, "minecraft:arrow", ME, "minecraft:zombie")
+    hurt(sim, "minecraft:player_attack", ME, "minecraft:player")
+    assert frame(sim) == ""
+    hurt(sim, "minecraft:arrow", ME, "minecraft:player")
+    assert frame(sim) == HIT_AT
+    assert ticks(sim, PLAY_TICKS - 1u64) == HIT_AT
+    assert frame(sim) == ""
+}
+
+test "the hitmarker can follow melee hits and stay a set time" {
+    let sim = world()
+    defer close(move sim)
+    set(sim, "hitmarkerOnAttack", "true")
+    set(sim, "hitmarkerStopOnEnd", "false")
+    hurt(sim, "minecraft:player_attack", ME, "minecraft:player")
+    assert frame(sim) == HIT_AT
+    assert ticks(sim, 14u64) == HIT_AT
+    assert frame(sim) == ""
+}
+
+test "a rocket bar empties while gliding and goes with the rocket" {
+    let sim = world()
+    defer close(move sim)
+    put(sim, 38u64, stack("minecraft:elytra"))
+    aim(sim, .None, FLAGS_GLIDING)
+    let rocket: ai.EntityId = marrow.sim_add_entity(sim.s, "minecraft:firework_rocket", 0i32, at(0.5f64), 0.1f32, 0.2f32, 1.0f32)
+    assert frame(sim) == "${ELYTRA_AT}rocket 152 131 14 15;"
+    // Flight 1 lasts 25.5 ticks: after 13 about half is left.
+    assert ticks(sim, 13u64) == "${ELYTRA_AT}rocket 152 131 8 15;"
+    provide { marrow.SimHost(sim.s) } { let _ = marrow.WorldWrite.entity_despawn(rocket) }
+    assert frame(sim) == ELYTRA_AT
+}
+
+test "the rocket bar stays when the rocket falls behind a fast glide" {
+    let sim = world()
+    defer close(move sim)
+    put(sim, 38u64, stack("minecraft:elytra"))
+    aim(sim, .None, FLAGS_GLIDING)
+    let rocket: ai.EntityId = marrow.sim_add_entity(sim.s, "minecraft:firework_rocket", 0i32, at(0.5f64), 0.1f32, 0.2f32, 1.0f32)
+    assert frame(sim) == "${ELYTRA_AT}rocket 152 131 14 15;"
+    // At full speed the mirrored rocket is more than 3 blocks from the player.
+    provide { marrow.SimHost(sim.s) } { let _: bool = marrow.WorldWrite.entity_set_pose(rocket, 10.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32) }
+    assert ticks(sim, 13u64) == "${ELYTRA_AT}rocket 152 131 8 15;"
+}
+
+test "rockets count only for a gliding player with an elytra" {
+    let sim = world()
+    defer close(move sim)
+    let _ = marrow.sim_add_entity(sim.s, "minecraft:firework_rocket", 0i32, at(0.5f64), 0.1f32, 0.2f32, 1.0f32)
+    put(sim, 38u64, stack("minecraft:elytra"))
+    assert frame(sim) == ELYTRA_AT
+    put(sim, 38u64, marrow.stack_handle_empty())
+    aim(sim, .None, FLAGS_GLIDING)
+    assert frame(sim) == ""
+    set(sim, "rocketHideWithoutElytra", "false")
+    assert frame(sim) == "rocket 152 131 14 15;"
+}
+
+priv fn block(sim: Sim) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.flags = marrow.PLAYER_FLAG_USING_ITEM
+    marrow.sim_set_player_vitals(sim.s, FOE, .Some(v))
+    marrow.sim_set_entity_item(sim.s, marrow.player_entity(FOE), marrow.ENTITY_HAND_OFF, stack("minecraft:shield"))
+}
+
+priv fn break_sound(sim: Sim, x: f64) {
+    let e: marrow.ClientSoundEvent = marrow.client_sound_event_empty()
+    e.sound_hash = id_of("minecraft:item.shield.break")
+    e.pos = at(x)
+    let _ = marrow.sim_push_client_sound_event(sim.s, e)
+}
+
+test "the shield icons are off by default" {
+    let sim = world()
+    defer close(move sim)
+    block(sim)
+    aim(sim, .Some(marrow.player_entity(FOE)), 0u32)
+    assert ticks(sim, 10u64) == "entity 152 112 15 15;"
+}
+
+test "the shield icon shows after five ticks of blocking" {
+    let sim = world()
+    defer close(move sim)
+    set(sim, "shieldIndicator", "true")
+    set(sim, "entityIndicator", "false")
+    block(sim)
+    aim(sim, .Some(marrow.player_entity(FOE)), 0u32)
+    assert ticks(sim, RAISE_TICKS - 1u64) == ""
+    assert frame(sim) == "shield_0 152 120 15 15;"
+    marrow.sim_set_entity_item(sim.s, marrow.player_entity(FOE), marrow.ENTITY_HAND_MAIN, stack("minecraft:bow"))
+    assert frame(sim) == ""
+}
+
+test "an axe swing that breaks a shield plays the five pictures" {
+    let sim = world()
+    defer close(move sim)
+    set(sim, "shieldBreak", "true")
+    set(sim, "entityIndicator", "false")
+    marrow.sim_add_tag(sim.s, id_of("minecraft:axes"), resource.key_from_bits(id_of("minecraft:iron_axe")))
+    block(sim)
+    aim(sim, .Some(marrow.player_entity(FOE)), 0u32)
+    assert ticks(sim, 4u64) == ""
+    // A break sound without an own swing is someone else's.
+    break_sound(sim, 2.0f64)
+    assert frame(sim) == ""
+    put(sim, 0u64, stack("minecraft:iron_axe"))
+    aim(sim, .Some(marrow.player_entity(FOE)), marrow.PLAYER_FLAG_SWINGING)
+    assert frame(sim) == ""
+    break_sound(sim, 40.0f64)
+    assert frame(sim) == ""
+    break_sound(sim, 2.0f64)
+    assert frame(sim) == "shield_0 152 120 15 15;"
+    assert ticks(sim, FRAME_TICKS) == "shield_1 152 120 15 15;"
+    assert ticks(sim, 4u64 * FRAME_TICKS - 1u64) == "shield_4 152 120 15 15;"
+    assert frame(sim) == ""
+}
+
+test "the attack indicator moves below the icons that would cover it and comes back" {
+    let sim = world()
+    defer close(move sim)
+    bars(sim, 0.5f32, 0u32)
+    assert frame(sim) == ""
+    assert marrow.sim_hud_suppress_mask(sim.s) == 0u32
+    put(sim, 38u64, stack("minecraft:elytra"))
+    assert frame(sim) == "${ELYTRA_AT}bg 152 136 16 4;bar 152 136 8 4;"
+    assert marrow.sim_hud_suppress_mask(sim.s) == marrow.HUD_SUPPRESS_ATTACK_INDICATOR
+    // Ready, but nothing to hit: Minecraft shows nothing, so does the mod.
+    bars(sim, 1.0f32, 0u32)
+    assert frame(sim) == ELYTRA_AT
+    assert marrow.sim_hud_suppress_mask(sim.s) == 0u32
+    set(sim, "moveAttackIndicator", "false")
+    bars(sim, 0.5f32, 0u32)
+    assert frame(sim) == ELYTRA_AT
+    assert marrow.sim_hud_suppress_mask(sim.s) == 0u32
+}
+
+test "the indicator goes below the lowest of stacked icons" {
+    let o: Options = default_options()
+    assert indicator_y(o, 0u32, 320i32, 240i32) == 129i32
+    assert indicator_y(o, 1u32 << ENTITY.to_u32(), 320i32, 240i32) == 129i32
+    assert indicator_y(o, 1u32 << ELYTRA.to_u32(), 320i32, 240i32) == 136i32
+    assert indicator_y(o, (1u32 << ELYTRA.to_u32()) | (1u32 << ROCKET.to_u32()), 320i32, 240i32) == 144i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn placed_sum() -> i32 {
+    let o: Options = default_options()
+    let r: marrow.Rect = place(o, ROCKET, 320i32, 240i32)
+    r.x.to_i32() + indicator_y(o, 63u32, 320i32, 240i32) + rocket_width(0.5f32)
+}
+
+test "working out places allocates nothing" {
+    assert placed_sum() > 0i32
+    assert rocket_width(0.0f32) == 2i32
+    assert rocket_width(1.0f32) == 14i32
+}
+
+test "the settings screen opens from the mod list with the saved values" {
+    let sim = world()
+    defer close(move sim)
+    set(sim, "hitmarkerDuration", "33")
+    let menu: Menu = provide { marrow.SimHost(sim.s) } { menu_new(load_options(), "zombie") }
+    assert menu.schema.fields.len() == 30u64
+    assert menu.store.values[13u64] == "33"
+}
