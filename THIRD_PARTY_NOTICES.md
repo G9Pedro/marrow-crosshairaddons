@@ -12,9 +12,10 @@ is not made by, endorsed by, or affiliated with the upstream author or Mojang St
 
 ## Included upstream material
 
-- `assets/crosshairaddons/icon.png`: upstream's `assets/walksy/icon.png`, by SakuraFX.
 - `assets/crosshairaddons/textures/gui/sprites/*.png`: the white pixel pictures that upstream
   defines as lists of pixels in `CrosshairAddonsConfig.java`, written as PNG files.
 
 The option names and descriptions follow upstream's settings screen. The entity mark idea is
 credited by upstream to Selyss (CrosshairIndicator). No Java source or build file was copied.
+
+The icon and logo are made with `marrow logo` and not taken from the original.
